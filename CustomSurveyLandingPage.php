@@ -16,6 +16,7 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
     const RATE_LIMIT_WINDOW_SECONDS = 900;
     const RATE_LIMIT_MAX_SESSION_ATTEMPTS = 10;
     const RATE_LIMIT_MAX_IP_ATTEMPTS = 30;
+    const SHARED_ADDRESS_FACTOR = 20;
     const RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS = 60;
     const RATE_LIMIT_FILE_TTL_SECONDS = 1800;
     const RATE_LIMIT_PRUNE_INTERVAL_SECONDS = 300;
@@ -46,8 +47,18 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
 
     private function getClientIp(): string
     {
-        $ip = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
-        return is_string($ip) && $ip !== '' ? $ip : 'unknown';
+        return \System::clientIpAddress() ?: 'unknown';
+    }
+
+    /**
+     * When REDCap only knows the load balancer's address, all visitors share it. A limit per address then counts everybody
+     * together, so it is raised. REDCap knows the visitor's address once the balancer is one of its trusted proxies.
+     * The header only tells that there is a proxy; it is never used as an address, because anybody can send one.
+     */
+    private function getMaxIpAttempts(): int
+    {
+        $shared = !empty($_SERVER['HTTP_X_FORWARDED_FOR']) && \System::clientIpAddress() === \System::clientIpAddress(false);
+        return self::RATE_LIMIT_MAX_IP_ATTEMPTS * ($shared ? self::SHARED_ADDRESS_FACTOR : 1);
     }
 
     protected function getRateLimitDir(): string
@@ -253,7 +264,7 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
             $decoded = $raw !== '' ? json_decode($raw, true) : null;
             $ipAttempts = is_array($decoded) ? $decoded : [];
             [$ipAttempts, $ipRetry] = $this->pruneAttempts($ipAttempts, $now, $window);
-            if (count($ipAttempts) >= self::RATE_LIMIT_MAX_IP_ATTEMPTS) {
+            if (count($ipAttempts) >= $this->getMaxIpAttempts()) {
                 return ['limited' => true, 'retry_after' => $ipRetry, 'unavailable' => false];
             }
         }
@@ -319,7 +330,7 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
                 $decoded = $raw !== '' ? json_decode($raw, true) : null;
                 $ipAttempts = is_array($decoded) ? $decoded : [];
                 [$ipAttempts, $ipRetry] = $this->pruneAttempts($ipAttempts, $now, $window);
-                if (count($ipAttempts) >= self::RATE_LIMIT_MAX_IP_ATTEMPTS) {
+                if (count($ipAttempts) >= $this->getMaxIpAttempts()) {
                     return ['allowed' => false, 'retry_after' => $ipRetry, 'unavailable' => false];
                 }
                 $ipAttempts[] = $now;

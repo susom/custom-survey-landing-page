@@ -7,3 +7,18 @@
 
 Tested: the cleanup, with 600 files of which 100 had expired (before: 66 were never removed; now all are gone after three rounds).
 Not tested yet: the waiting time on the page after the computer was asleep.
+
+## Limits behind a load balancer
+
+Behind a load balancer every visitor reaches REDCap with the balancer's address, unless REDCap was told to trust the
+balancer (Control Center > Security & Authentication > "Use X-Forwarded-For from trusted proxies to identify clients?").
+The limit per address then counts everybody together: 30 code checks by different people locked out all others. In that case the
+limit is now 600 in 15 minutes. The limit of 10 per browser stays.
+
+Measured on REDCap 17.6.7 with different people, one attempt each:
+
+| | Before | Now |
+|---|---|---|
+| No balancer | 30 | 30 |
+| Balancer REDCap does not trust | 30 | 600 |
+| Trusted balancer, one visitor | 30 | 30 |
