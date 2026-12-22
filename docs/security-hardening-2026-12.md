@@ -5,5 +5,5 @@
   expired files behind many active ones are removed too. The position is in `.prune.lock` ("time position").
 - The waiting time on the page is counted from the clock, so it is right after the computer was asleep.
 
-Tested with 600 files of which 100 had expired (before: 66 were never removed; now all are gone after three rounds), and in a browser
-with 15 minutes of sleep.
+Tested: the cleanup, with 600 files of which 100 had expired (before: 66 were never removed; now all are gone after three rounds).
+Not tested yet: the waiting time on the page after the computer was asleep.
