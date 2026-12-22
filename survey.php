@@ -4,27 +4,71 @@ namespace Stanford\CustomSurveyLandingPage;
 
 use HtmlPage;
 
+$project_id = (int)($module->getProjectId() ?? 0);
+
+// Handle rate-limited server-side access-code check before sending HTML headers
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && ($_POST['action'] ?? '') === 'check_code') {
+    header('Content-Type: application/json; charset=UTF-8');
+    $code = $_POST['code'] ?? '';
+    if (!is_string($code) || !preg_match('/^[A-Za-z0-9-]{1,32}$/', $code)) {
+        http_response_code(400);
+        echo json_encode(['status' => 'error', 'message' => 'Invalid code format.']);
+        exit();
+    }
+
+    $limit = $module->consumeRateLimitAttempt($project_id);
+    if (!$limit['allowed']) {
+        http_response_code(429);
+        header('Retry-After: ' . (int)$limit['retry_after']);
+        echo json_encode([
+            'status' => 'rate_limited',
+            'retry_after' => (int)$limit['retry_after'],
+            'message' => 'Too many attempts. Please wait and try again.',
+        ]);
+        exit();
+    }
+
+    $status = $module->verifyAccessCode($code);
+    if ($status === 'error') {
+        http_response_code(502);
+    }
+    echo json_encode(['status' => $status]);
+    exit();
+}
+
+$rate_limit_status = $module->getRateLimitStatus($project_id);
+$is_rate_limited = !empty($rate_limit_status['limited']);
+if ($is_rate_limited) {
+    http_response_code(429);
+    header('Retry-After: ' . (int)$rate_limit_status['retry_after']);
+}
+
 $HtmlPage = new HtmlPage();
 $HtmlPage->PrintHeaderExt();
 
 
-$title = $module->getProjectSetting('title');
+$title = (string)($module->getProjectSetting('title') ?? '');
 $desc = $module->getProjectSetting('desc');
 $input_label = $module->getProjectSetting('input-label');
 $input_placeholder = $module->getProjectSetting('placeholder');
 
+$img_logo = $module->getAnyImage64("logo");
+$img_bg = $module->getAnyImage64("image");
 $img_partner_1 = $module->getAnyImage64("partner-1");
 $img_partner_2 = $module->getAnyImage64("partner-2");
 $img_partner_3 = $module->getAnyImage64("partner-3");
-$footerText = $module->getProjectSetting('footer-text');
+$footerText = (string)($module->getProjectSetting('footer-text') ?? '');
 
-$access_type = $_GET["access"];
-$access_code_length = $module->getAccessCodeLength($access_type);
-$query_string =  $_SERVER['QUERY_STRING'];
-//  Remove last access parameter to omit bloated url
-if ( strpos($query_string, '&access') !== false) {
-    $query_string = substr( $query_string,0,strpos($query_string, '&access') );
+$access_type = (isset($_GET["access"]) && is_string($_GET["access"])) ? $_GET["access"] : 'default';
+if (!in_array($access_type, ['default', 'short', 'numeral'], true)) {
+    $access_type = 'default';
 }
+$access_code_length = (int)$module->getAccessCodeLength($access_type);
+$query_params = $_GET;
+unset($query_params['access']);
+$query_string = http_build_query($query_params, '', '&', PHP_QUERY_RFC3986);
+$href_base = htmlspecialchars($query_string, ENT_QUOTES, 'UTF-8');
+$href_prefix = $href_base !== '' ? $href_base . '&amp;' : '';
 // Show the results
 
 ?>
@@ -32,10 +76,10 @@ if ( strpos($query_string, '&access') !== false) {
         <div class="wrapper wrapper-w580">
             <div class="card card-shadow">
                 <div class="card-header text-center">
-                    <?php if( $module->getAnyImage64("logo") ): ?>
-                        <img id="survey-logo" src="<?= $module->getAnyImage64("logo") ?>">
-                    <?php elseif(!empty($title)): ?>
-                        <h2 class="h2 text-center"><?= $title ?></h2>
+                    <?php if ($img_logo): ?>
+                        <img id="survey-logo" src="<?= htmlspecialchars($img_logo, ENT_QUOTES, 'UTF-8') ?>">
+                    <?php elseif($title !== ''): ?>
+                        <h2 class="h2 text-center"><?= htmlspecialchars($title, ENT_QUOTES, 'UTF-8') ?></h2>
                     <?php endif; ?>
                 </div>
                 <div class="card-body pt-3 pb-5">
@@ -49,23 +93,27 @@ if ( strpos($query_string, '&access') !== false) {
                             </div>
                         </div>
                         <div class="list-group mt-3">
-                            <a href="?<?php echo $query_string ?>&access=default" class="list-group-item list-group-item-action <?php if($access_type != 'short' && $access_type != 'numeral') echo 'disabled' ?>">
+                            <a href="?<?= $href_prefix ?>access=default" class="list-group-item list-group-item-action <?php if($access_type != 'short' && $access_type != 'numeral') echo 'disabled' ?>">
                                 <?= $module->tt("code_choice_default")?>
                             </a>
-                            <a href="?<?php echo $query_string ?>&access=short" class="list-group-item list-group-item-action <?php if($access_type == 'short') echo 'disabled' ?> ">
+                            <a href="?<?= $href_prefix ?>access=short" class="list-group-item list-group-item-action <?php if($access_type == 'short') echo 'disabled' ?> ">
                                 <?= $module->tt("code_choice_short")?>
                             </a>
-                            <a href="?<?php echo $query_string ?>&access=numeral" class="list-group-item list-group-item-action <?php if($access_type == 'numeral') echo 'disabled' ?>">
+                            <a href="?<?= $href_prefix ?>access=numeral" class="list-group-item list-group-item-action <?php if($access_type == 'numeral') echo 'disabled' ?>">
                                 <?=$module->tt("code_choice_numeral")?>
                             </a>
                         </div>
                     </div>
                     <div id="main-wrap" class="form-wrap">
+                        <div id="alert-rate-limit" class="alert alert-danger <?php if (!$is_rate_limited) echo 'hidden'; ?>" role="alert">
+                            <i class="fa fa-exclamation-triangle"></i>
+                            Too many attempts. Please wait <?php echo (int)$rate_limit_status['retry_after']; ?> seconds and try again.
+                        </div>
                         <div id="alert-error" class="alert alert-danger hidden" role="alert">
                             <i class="fa fa-error-circle"></i>
                             <?=$module->tt("alert_error")?>
                         </div>                   
-                        <div id="alert-info" class="alert alert-light" role="alert">
+                        <div id="alert-info" class="alert alert-light <?php if ($is_rate_limited) echo 'hidden'; ?>" role="alert">
                             <i class="fa fa-info-circle"></i>
                             <?=$module->tt("alert_info", $access_code_length)?>                            
                         </div>
@@ -84,7 +132,7 @@ if ( strpos($query_string, '&access') !== false) {
                                         <?php 
 
                                         for ($i=1; $i <= $access_code_length; $i++) { 
-                                            echo '<input id="access-digit-'.$i.'" data-pos="'.$i.'" size="1" maxLength="1" type="text" class="form-control stacked">';
+                                            echo '<input id="access-digit-'.$i.'" data-pos="'.$i.'" size="1" maxLength="1" type="text" class="form-control stacked"'.($is_rate_limited ? ' disabled' : '').'>';
                                         }
                                         ?>
                                         <!-- input that actually is being submitted -->
@@ -107,7 +155,7 @@ if ( strpos($query_string, '&access') !== false) {
                             <?php endif; ?>
                         </form>
                         <!-- hidden form to send the actual request for redirect -->
-                        <form id="redirect_form" method="POST" action="<?php echo APP_PATH_SURVEY_FULL ?>">
+                        <form id="redirect_form" method="POST" action="<?php echo htmlspecialchars(APP_PATH_SURVEY_FULL, ENT_QUOTES, 'UTF-8') ?>">
                             <input name="code" id="code_redirect" type="hidden">
                         </form>
                     </div>
@@ -117,25 +165,25 @@ if ( strpos($query_string, '&access') !== false) {
 
                         <?php if($img_partner_1): ?>
                             <div class="col">
-                                <img id="partner-1" src="<?= $img_partner_1?>">
+                                <img id="partner-1" src="<?= htmlspecialchars($img_partner_1, ENT_QUOTES, 'UTF-8') ?>">
                             </div>
                         <?php endif; ?>
                         <?php if($img_partner_2): ?>
                             <div class="col">
-                                <img id="partner-2" src="<?= $img_partner_2?>">
+                                <img id="partner-2" src="<?= htmlspecialchars($img_partner_2, ENT_QUOTES, 'UTF-8') ?>">
                             </div>
                         <?php endif; ?>
                         <?php if($img_partner_3): ?>
                             <div class="col">
-                                <img id="partner-3" src="<?= $img_partner_3?>">
+                                <img id="partner-3" src="<?= htmlspecialchars($img_partner_3, ENT_QUOTES, 'UTF-8') ?>">
                             </div>
                         <?php endif; ?>
 
                     </div>
                     <div class="row text-center">
                         <div class="col pt-3">
-                            <?php if(!empty($footerText)): ?>
-                                <small class="text-black-50"><?= $footerText ?></small>
+                            <?php if($footerText !== ''): ?>
+                                <small class="text-black-50"><?= htmlspecialchars($footerText, ENT_QUOTES, 'UTF-8') ?></small>
                             <?php endif; ?>
                         </div>
                     </div>                          
@@ -320,18 +368,21 @@ if ( strpos($query_string, '&access') !== false) {
             $.ajax({
                 type: 'POST',
                 cache: false,
-                url: '<?php echo APP_PATH_SURVEY_FULL ?>',
-                data: 'id=access_code_form_send&'+$(this).serialize(), 
+                dataType: 'json',
+                url: window.location.href,
+                data: {
+                    action: 'check_code',
+                    code: $("#code").val()
+                },
                 success: function(response) {
                     setTimeout(function() {
-                        // Dirty solution since there is no API-Endpoint to check if code is valid
-                        if( $(response).find('#surveytitlelogo').length >= 1 ) {
+                        if (response && response.status === 'valid') {
                             /* Trigger redirect form on success */
                             $("#alert-success").fadeIn();
                             $(".loading").hide();
                             $(".connecting").show();
                             $("#redirect_form").submit();
-                        } else if($(response).find("#survey_code_form").length >= 1) {
+                        } else if (response && response.status === 'invalid') {
                             /* Reset form if code is not valid */
                             $("#alert-error").fadeIn();
                             $("#alert-info").fadeIn();
@@ -341,17 +392,34 @@ if ( strpos($query_string, '&access') !== false) {
                             checkIfValid();
                             $(".loading").hide();
                             $(".not-loading").show();
-                        } else {
-                            //   Fallback if none works
+                        } else if (response && response.status === 'unknown') {
+                            // Fallback if survey markup changed (still rate-limited server-side)
                             $("#redirect_form").submit();
+                            $(".loading").hide();
+                            $(".not-loading").show();
+                        } else {
+                            $("#alert-error").fadeIn();
+                            $("input.form-control").prop("disabled", false);
+                            checkIfValid();
                             $(".loading").hide();
                             $(".not-loading").show();
                         }
                     }, 1250); // simulate default loading time for UX
-
-                    },
-                error: function(err) {
-                    console.log(err);
+                },
+                error: function(xhr) {
+                    $(".loading").hide();
+                    $(".not-loading").show();
+                    if (xhr.status === 429) {
+                        var retry = (xhr.responseJSON && xhr.responseJSON.retry_after) ? parseInt(xhr.responseJSON.retry_after, 10) : 0;
+                        $("#alert-info, #alert-ready, #alert-error").hide();
+                        $("#alert-rate-limit").text(retry > 0 ? "Too many attempts. Please wait " + retry + " seconds and try again." : "Too many attempts. Please wait and try again.").fadeIn();
+                        $("input.form-control").prop("disabled", true);
+                        $("#submit-btn").prop("disabled", true);
+                    } else {
+                        $("#alert-error").fadeIn();
+                        $("input.form-control").prop("disabled", false);
+                        checkIfValid();
+                    }
                 }
             });        
         });
@@ -367,13 +435,14 @@ if ( strpos($query_string, '&access') !== false) {
     */
 
     body {
-        background: url(<?php echo $module->getAnyImage64("image")?>) no-repeat center center fixed;
+        <?php if ($img_bg): ?>
+        background: url('<?php echo htmlspecialchars($img_bg, ENT_QUOTES, 'UTF-8') ?>') no-repeat center center fixed;
+        <?php endif; ?>
         -webkit-background-size: cover;
         -moz-background-size: cover;
         -o-background-size: cover;
         background-size: cover;
         <?php
-            global $project_id;
             if ($module->getProjectSetting('align-top', $project_id )) {
                 echo "background-position: center top;\n";
             }
