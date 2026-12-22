@@ -410,8 +410,10 @@ $href_prefix = $href_base !== '' ? $href_base . '&amp;' : '';
             $("#alert-rate-limit-text").text(prefix + remaining + " seconds and try again.");
             $("#alert-rate-limit").fadeIn();
 
+            // Count from the clock: a sleeping computer or a background tab skips timer calls.
+            var unlockAt = Date.now() + remaining * 1000;
             rateLimitTimer = setInterval(function() {
-                remaining -= 1;
+                remaining = Math.ceil((unlockAt - Date.now()) / 1000);
                 if (remaining <= 0) {
                     clearInterval(rateLimitTimer);
                     rateLimitTimer = null;

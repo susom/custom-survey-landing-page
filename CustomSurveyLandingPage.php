@@ -86,6 +86,11 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
         return true;
     }
 
+    private function writePruneState($lockFh, int $time, int $skip): bool
+    {
+        return @ftruncate($lockFh, 0) && @rewind($lockFh) && $this->writeAll($lockFh, "$time $skip") && @fflush($lockFh);
+    }
+
     /**
      * Concurrency-safe opportunistic pruning of expired per-IP rate-limit files.
      * Uses a non-blocking lock file and caps examined entries per sweep to bound latency.
@@ -106,12 +111,14 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
                 return;
             }
             $rawLast = @stream_get_contents($lockFh);
-            $lastRun = (is_string($rawLast) && ctype_digit(trim($rawLast))) ? (int)trim($rawLast) : 0;
+            // "<time of the last sweep> <number of files it got through>"
+            $state = is_string($rawLast) && preg_match('/^(\d+)(?: (\d+))?$/', trim($rawLast), $m) ? $m : [];
+            $lastRun = (int)($state[1] ?? 0);
+            $skip = (int)($state[2] ?? 0);
             if ($lastRun > 0 && ($now - $lastRun) < self::RATE_LIMIT_PRUNE_INTERVAL_SECONDS) {
                 return;
             }
-            $marker = (string)$now;
-            if (!@ftruncate($lockFh, 0) || !@rewind($lockFh) || !$this->writeAll($lockFh, $marker) || !@fflush($lockFh)) {
+            if (!$this->writePruneState($lockFh, $now, $skip)) {
                 return;
             }
 
@@ -119,10 +126,15 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
             if ($dh === false) {
                 return;
             }
-            $examined = 0;
+            $examined = $removed = $seen = 0;
+            $entry = false;
             try {
                 while ($examined < self::RATE_LIMIT_PRUNE_MAX_FILES && ($entry = readdir($dh)) !== false) {
                     if ($entry === '.' || $entry === '..' || !preg_match('/^[0-9a-f]{64}\.json$/', $entry)) {
+                        continue;
+                    }
+                    // Go on where the last sweep stopped, so files behind 200 active ones are reached too.
+                    if ($seen++ < $skip) {
                         continue;
                     }
                     $examined++;
@@ -148,7 +160,9 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
                         if (($now - (int)$stat['mtime']) < self::RATE_LIMIT_FILE_TTL_SECONDS) {
                             continue;
                         }
-                        @unlink($filePath);
+                        if (@unlink($filePath)) {
+                            $removed++;
+                        }
                     } finally {
                         @flock($fh, LOCK_UN);
                         @fclose($fh);
@@ -157,6 +171,7 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
             } finally {
                 closedir($dh);
             }
+            $this->writePruneState($lockFh, $now, $entry === false ? 0 : $skip + $examined - $removed);
         } finally {
             @flock($lockFh, LOCK_UN);
             @fclose($lockFh);
