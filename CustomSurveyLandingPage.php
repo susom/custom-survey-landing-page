@@ -16,6 +16,10 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
     const RATE_LIMIT_WINDOW_SECONDS = 900;
     const RATE_LIMIT_MAX_SESSION_ATTEMPTS = 10;
     const RATE_LIMIT_MAX_IP_ATTEMPTS = 30;
+    const RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS = 60;
+    const RATE_LIMIT_FILE_TTL_SECONDS = 1800;
+    const RATE_LIMIT_PRUNE_INTERVAL_SECONDS = 300;
+    const RATE_LIMIT_PRUNE_MAX_FILES = 200;
 
     public function getAnyImage64($key) {
         $img_doc_id = $this->getProjectSetting($key);
@@ -46,17 +50,117 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
         return is_string($ip) && $ip !== '' ? $ip : 'unknown';
     }
 
+    protected function getRateLimitDir(): string
+    {
+        return rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'redcap_cslp_rl';
+    }
+
     private function getRateLimitFilePath(int $projectId, string $ip): ?string
     {
-        $dir = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'redcap_cslp_rl';
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0700, true);
+        $dir = $this->getRateLimitDir();
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return null;
         }
         if (!is_dir($dir) || !is_writable($dir)) {
             return null;
         }
         $hash = hash('sha256', $projectId . '|' . $ip);
         return $dir . DIRECTORY_SEPARATOR . $hash . '.json';
+    }
+
+    /**
+     * Write the complete payload to an already-truncated, rewound stream, handling partial writes.
+     * @param resource $fh
+     */
+    private function writeAll($fh, string $payload): bool
+    {
+        $length = strlen($payload);
+        $writtenTotal = 0;
+        while ($writtenTotal < $length) {
+            $written = @fwrite($fh, substr($payload, $writtenTotal));
+            if ($written === false || $written === 0) {
+                return false;
+            }
+            $writtenTotal += $written;
+        }
+        return true;
+    }
+
+    /**
+     * Concurrency-safe opportunistic pruning of expired per-IP rate-limit files.
+     * Uses a non-blocking lock file and caps examined entries per sweep to bound latency.
+     */
+    private function maybePruneRateLimitDir(string $dir, int $now): void
+    {
+        $lockPath = $dir . DIRECTORY_SEPARATOR . '.prune.lock';
+        $lockFh = @fopen($lockPath, 'c+');
+        if ($lockFh === false) {
+            return;
+        }
+
+        try {
+            if (!@flock($lockFh, LOCK_EX | LOCK_NB)) {
+                return;
+            }
+            if (!@rewind($lockFh)) {
+                return;
+            }
+            $rawLast = @stream_get_contents($lockFh);
+            $lastRun = (is_string($rawLast) && ctype_digit(trim($rawLast))) ? (int)trim($rawLast) : 0;
+            if ($lastRun > 0 && ($now - $lastRun) < self::RATE_LIMIT_PRUNE_INTERVAL_SECONDS) {
+                return;
+            }
+            $marker = (string)$now;
+            if (!@ftruncate($lockFh, 0) || !@rewind($lockFh) || !$this->writeAll($lockFh, $marker) || !@fflush($lockFh)) {
+                return;
+            }
+
+            $dh = @opendir($dir);
+            if ($dh === false) {
+                return;
+            }
+            $examined = 0;
+            try {
+                while ($examined < self::RATE_LIMIT_PRUNE_MAX_FILES && ($entry = readdir($dh)) !== false) {
+                    if ($entry === '.' || $entry === '..' || !preg_match('/^[0-9a-f]{64}\.json$/', $entry)) {
+                        continue;
+                    }
+                    $examined++;
+                    $filePath = $dir . DIRECTORY_SEPARATOR . $entry;
+                    $mtime = @filemtime($filePath);
+                    if ($mtime === false || ($now - $mtime) < self::RATE_LIMIT_FILE_TTL_SECONDS) {
+                        continue;
+                    }
+                    $fh = @fopen($filePath, 'c+');
+                    if ($fh === false) {
+                        continue;
+                    }
+                    try {
+                        if (!@flock($fh, LOCK_EX | LOCK_NB)) {
+                            continue;
+                        }
+                        $stat = @fstat($fh);
+                        clearstatcache(true, $filePath);
+                        $pathStat = @stat($filePath);
+                        if ($stat === false || $pathStat === false || $stat['ino'] !== $pathStat['ino']) {
+                            continue;
+                        }
+                        if (($now - (int)$stat['mtime']) < self::RATE_LIMIT_FILE_TTL_SECONDS) {
+                            continue;
+                        }
+                        @unlink($filePath);
+                    } finally {
+                        @flock($fh, LOCK_UN);
+                        @fclose($fh);
+                    }
+                }
+            } finally {
+                closedir($dh);
+            }
+        } finally {
+            @flock($lockFh, LOCK_UN);
+            @fclose($lockFh);
+        }
     }
 
     /**
@@ -80,7 +184,8 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
 
     /**
      * Check per-session and per-IP rate limits without consuming an attempt.
-     * @return array{limited: bool, retry_after: int}
+     * Fails closed (unavailable=true) if the per-IP backing store cannot be accessed.
+     * @return array{limited: bool, retry_after: int, unavailable: bool}
      */
     public function getRateLimitStatus(int $projectId): array
     {
@@ -97,32 +202,54 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
             $_SESSION['cslp_rate_limit'][$projectId] = $sessionAttempts;
         }
         if (count($sessionAttempts) >= self::RATE_LIMIT_MAX_SESSION_ATTEMPTS) {
-            return ['limited' => true, 'retry_after' => $sessionRetry];
+            return ['limited' => true, 'retry_after' => $sessionRetry, 'unavailable' => false];
         }
 
         $ipPath = $this->getRateLimitFilePath($projectId, $this->getClientIp());
-        if ($ipPath !== null && is_file($ipPath)) {
+        if ($ipPath === null) {
+            error_log('CustomSurveyLandingPage: rate limit dir unavailable; failing closed');
+            return ['limited' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+        }
+
+        if (is_file($ipPath)) {
             $fh = @fopen($ipPath, 'r');
-            if ($fh !== false) {
-                @flock($fh, LOCK_SH);
-                $raw = stream_get_contents($fh);
-                @flock($fh, LOCK_UN);
-                fclose($fh);
-                $decoded = is_string($raw) ? json_decode($raw, true) : null;
-                $ipAttempts = is_array($decoded) ? $decoded : [];
-                [$ipAttempts, $ipRetry] = $this->pruneAttempts($ipAttempts, $now, $window);
-                if (count($ipAttempts) >= self::RATE_LIMIT_MAX_IP_ATTEMPTS) {
-                    return ['limited' => true, 'retry_after' => $ipRetry];
+            if ($fh === false) {
+                clearstatcache(true, $ipPath);
+                if (!file_exists($ipPath)) {
+                    return ['limited' => false, 'retry_after' => 0, 'unavailable' => false];
                 }
+                error_log('CustomSurveyLandingPage: unable to open rate limit file for reading; failing closed');
+                return ['limited' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+            }
+            try {
+                if (!@flock($fh, LOCK_SH)) {
+                    error_log('CustomSurveyLandingPage: unable to lock rate limit file for reading; failing closed');
+                    return ['limited' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+                }
+                $raw = @stream_get_contents($fh);
+                if ($raw === false) {
+                    error_log('CustomSurveyLandingPage: unable to read rate limit file; failing closed');
+                    return ['limited' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+                }
+            } finally {
+                @flock($fh, LOCK_UN);
+                @fclose($fh);
+            }
+            $decoded = $raw !== '' ? json_decode($raw, true) : null;
+            $ipAttempts = is_array($decoded) ? $decoded : [];
+            [$ipAttempts, $ipRetry] = $this->pruneAttempts($ipAttempts, $now, $window);
+            if (count($ipAttempts) >= self::RATE_LIMIT_MAX_IP_ATTEMPTS) {
+                return ['limited' => true, 'retry_after' => $ipRetry, 'unavailable' => false];
             }
         }
 
-        return ['limited' => false, 'retry_after' => 0];
+        return ['limited' => false, 'retry_after' => 0, 'unavailable' => false];
     }
 
     /**
      * Atomically check and record an access-code attempt under per-session and per-IP limits.
-     * @return array{allowed: bool, retry_after: int}
+     * Fails closed (allowed=false, unavailable=true) if the per-IP backing store fails.
+     * @return array{allowed: bool, retry_after: int, unavailable: bool}
      */
     public function consumeRateLimitAttempt(int $projectId): array
     {
@@ -136,44 +263,77 @@ class CustomSurveyLandingPage extends \ExternalModules\AbstractExternalModule
         }
         [$sessionAttempts, $sessionRetry] = $this->pruneAttempts($sessionAttempts, $now, $window);
         if (count($sessionAttempts) >= self::RATE_LIMIT_MAX_SESSION_ATTEMPTS) {
-            return ['allowed' => false, 'retry_after' => $sessionRetry];
+            return ['allowed' => false, 'retry_after' => $sessionRetry, 'unavailable' => false];
         }
 
         $ipPath = $this->getRateLimitFilePath($projectId, $this->getClientIp());
-        if ($ipPath !== null) {
+        if ($ipPath === null) {
+            error_log('CustomSurveyLandingPage: rate limit temp dir unavailable; failing closed');
+            return ['allowed' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+        }
+
+        $updated = false;
+        for ($attempt = 0; $attempt < 3; $attempt++) {
             $fh = @fopen($ipPath, 'c+');
-            if ($fh !== false) {
-                @flock($fh, LOCK_EX);
-                rewind($fh);
-                $raw = stream_get_contents($fh);
-                $decoded = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+            if ($fh === false) {
+                error_log('CustomSurveyLandingPage: unable to open rate limit file; failing closed');
+                return ['allowed' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+            }
+
+            try {
+                if (!@flock($fh, LOCK_EX)) {
+                    error_log('CustomSurveyLandingPage: unable to lock rate limit file; failing closed');
+                    return ['allowed' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+                }
+                // Guard against concurrent opportunistic pruning unlinking this path before LOCK_EX.
+                $fhStat = @fstat($fh);
+                clearstatcache(true, $ipPath);
+                $pathStat = @stat($ipPath);
+                if ($fhStat === false || $pathStat === false || $fhStat['ino'] !== $pathStat['ino']) {
+                    continue;
+                }
+                if (!@rewind($fh)) {
+                    error_log('CustomSurveyLandingPage: unable to rewind rate limit file; failing closed');
+                    return ['allowed' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+                }
+                $raw = @stream_get_contents($fh);
+                if ($raw === false) {
+                    error_log('CustomSurveyLandingPage: unable to read rate limit file; failing closed');
+                    return ['allowed' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+                }
+                $decoded = $raw !== '' ? json_decode($raw, true) : null;
                 $ipAttempts = is_array($decoded) ? $decoded : [];
                 [$ipAttempts, $ipRetry] = $this->pruneAttempts($ipAttempts, $now, $window);
                 if (count($ipAttempts) >= self::RATE_LIMIT_MAX_IP_ATTEMPTS) {
-                    @flock($fh, LOCK_UN);
-                    fclose($fh);
-                    return ['allowed' => false, 'retry_after' => $ipRetry];
+                    return ['allowed' => false, 'retry_after' => $ipRetry, 'unavailable' => false];
                 }
                 $ipAttempts[] = $now;
-                ftruncate($fh, 0);
-                rewind($fh);
-                fwrite($fh, json_encode($ipAttempts));
-                fflush($fh);
+                $payload = json_encode($ipAttempts);
+                if (!is_string($payload) || !@ftruncate($fh, 0) || !@rewind($fh) || !$this->writeAll($fh, $payload) || !@fflush($fh)) {
+                    error_log('CustomSurveyLandingPage: unable to persist rate limit file; failing closed');
+                    return ['allowed' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+                }
+                $updated = true;
+                break;
+            } finally {
                 @flock($fh, LOCK_UN);
-                fclose($fh);
-            } else {
-                error_log('CustomSurveyLandingPage: unable to open rate limit file');
+                @fclose($fh);
             }
-        } else {
-            error_log('CustomSurveyLandingPage: rate limit temp dir unavailable; falling back to session-only');
         }
+
+        if (!$updated) {
+            error_log('CustomSurveyLandingPage: rate limit file contention; failing closed');
+            return ['allowed' => false, 'retry_after' => self::RATE_LIMIT_UNAVAILABLE_RETRY_SECONDS, 'unavailable' => true];
+        }
+
+        $this->maybePruneRateLimitDir($this->getRateLimitDir(), $now);
 
         $sessionAttempts[] = $now;
         if (isset($_SESSION)) {
             $_SESSION['cslp_rate_limit'][$projectId] = $sessionAttempts;
         }
 
-        return ['allowed' => true, 'retry_after' => 0];
+        return ['allowed' => true, 'retry_after' => 0, 'unavailable' => false];
     }
 
     /**

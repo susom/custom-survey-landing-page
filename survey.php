@@ -17,6 +17,16 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && ($_POST['action'] ?? '') ==
     }
 
     $limit = $module->consumeRateLimitAttempt($project_id);
+    if (!empty($limit['unavailable'])) {
+        http_response_code(503);
+        header('Retry-After: ' . (int)$limit['retry_after']);
+        echo json_encode([
+            'status' => 'unavailable',
+            'retry_after' => (int)$limit['retry_after'],
+            'message' => 'Verification is temporarily unavailable. Please wait and try again.',
+        ]);
+        exit();
+    }
     if (!$limit['allowed']) {
         http_response_code(429);
         header('Retry-After: ' . (int)$limit['retry_after']);
@@ -37,8 +47,13 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && ($_POST['action'] ?? '') ==
 }
 
 $rate_limit_status = $module->getRateLimitStatus($project_id);
+$is_rate_limit_unavailable = !empty($rate_limit_status['unavailable']);
 $is_rate_limited = !empty($rate_limit_status['limited']);
-if ($is_rate_limited) {
+$is_blocked = $is_rate_limited || $is_rate_limit_unavailable;
+if ($is_rate_limit_unavailable) {
+    http_response_code(503);
+    header('Retry-After: ' . (int)$rate_limit_status['retry_after']);
+} elseif ($is_rate_limited) {
     http_response_code(429);
     header('Retry-After: ' . (int)$rate_limit_status['retry_after']);
 }
@@ -105,15 +120,21 @@ $href_prefix = $href_base !== '' ? $href_base . '&amp;' : '';
                         </div>
                     </div>
                     <div id="main-wrap" class="form-wrap">
-                        <div id="alert-rate-limit" class="alert alert-danger <?php if (!$is_rate_limited) echo 'hidden'; ?>" role="alert">
+                        <div id="alert-rate-limit" class="alert alert-danger <?php if (!$is_blocked) echo 'hidden'; ?>" role="alert">
                             <i class="fa fa-exclamation-triangle"></i>
-                            Too many attempts. Please wait <?php echo (int)$rate_limit_status['retry_after']; ?> seconds and try again.
+                            <span id="alert-rate-limit-text"><?php
+                                if ($is_rate_limit_unavailable) {
+                                    echo 'Verification is temporarily unavailable. Please wait ' . (int)$rate_limit_status['retry_after'] . ' seconds and try again.';
+                                } else {
+                                    echo 'Too many attempts. Please wait ' . (int)$rate_limit_status['retry_after'] . ' seconds and try again.';
+                                }
+                            ?></span>
                         </div>
                         <div id="alert-error" class="alert alert-danger hidden" role="alert">
                             <i class="fa fa-error-circle"></i>
                             <?=$module->tt("alert_error")?>
                         </div>                   
-                        <div id="alert-info" class="alert alert-light <?php if ($is_rate_limited) echo 'hidden'; ?>" role="alert">
+                        <div id="alert-info" class="alert alert-light <?php if ($is_blocked) echo 'hidden'; ?>" role="alert">
                             <i class="fa fa-info-circle"></i>
                             <?=$module->tt("alert_info", $access_code_length)?>                            
                         </div>
@@ -132,7 +153,7 @@ $href_prefix = $href_base !== '' ? $href_base . '&amp;' : '';
                                         <?php 
 
                                         for ($i=1; $i <= $access_code_length; $i++) { 
-                                            echo '<input id="access-digit-'.$i.'" data-pos="'.$i.'" size="1" maxLength="1" type="text" class="form-control stacked"'.($is_rate_limited ? ' disabled' : '').'>';
+                                            echo '<input id="access-digit-'.$i.'" data-pos="'.$i.'" size="1" maxLength="1" type="text" class="form-control stacked"'.($is_blocked ? ' disabled' : '').'>';
                                         }
                                         ?>
                                         <!-- input that actually is being submitted -->
@@ -355,6 +376,62 @@ $href_prefix = $href_base !== '' ? $href_base . '&amp;' : '';
         body.on('paste', 'input', onPaste);
 
 
+        var rateLimitTimer = null;
+
+        function startRateLimitCountdown(seconds, isUnavailable) {
+            if (rateLimitTimer !== null) {
+                clearInterval(rateLimitTimer);
+                rateLimitTimer = null;
+            }
+            var remaining = parseInt(seconds, 10);
+            var prefix = isUnavailable
+                ? "Verification is temporarily unavailable. Please wait "
+                : "Too many attempts. Please wait ";
+
+            $("#alert-info, #alert-ready, #alert-error").hide();
+            $("input.form-control").prop("disabled", true);
+            $("#submit-btn").prop("disabled", true);
+
+            if (!remaining || remaining <= 0) {
+                var $msg = $("#alert-rate-limit-text").text(
+                    isUnavailable
+                        ? "Verification is temporarily unavailable. Please wait a moment and reload to try again. "
+                        : "Too many attempts. Please wait a moment and reload to try again. "
+                );
+                $("<button>", {
+                    type: "button",
+                    "class": "btn btn-link btn-sm p-0 align-baseline",
+                    text: "Reload"
+                }).on("click", function() { window.location.reload(); }).appendTo($msg);
+                $("#alert-rate-limit").fadeIn();
+                return;
+            }
+
+            $("#alert-rate-limit-text").text(prefix + remaining + " seconds and try again.");
+            $("#alert-rate-limit").fadeIn();
+
+            rateLimitTimer = setInterval(function() {
+                remaining -= 1;
+                if (remaining <= 0) {
+                    clearInterval(rateLimitTimer);
+                    rateLimitTimer = null;
+                    $("#alert-rate-limit").hide();
+                    $("input.form-control").prop("disabled", false);
+                    checkIfValid();
+                    var firstEmpty = $("input.form-control").filter(function() { return $(this).val() === ""; }).first();
+                    (firstEmpty.length ? firstEmpty : $("input.form-control").first()).focus();
+                } else {
+                    $("#alert-rate-limit-text").text(prefix + remaining + " seconds and try again.");
+                }
+            }, 1000);
+        }
+
+        var initialRetryAfter = <?php echo $is_blocked ? (int)$rate_limit_status['retry_after'] : 0; ?>;
+        var initialUnavailable = <?php echo $is_rate_limit_unavailable ? 'true' : 'false'; ?>;
+        if (<?php echo $is_blocked ? 'true' : 'false'; ?>) {
+            startRateLimitCountdown(initialRetryAfter, initialUnavailable);
+        }
+
         $('form[name=access-code-form]').submit(function(e){
             e.preventDefault();
 
@@ -409,12 +486,12 @@ $href_prefix = $href_base !== '' ? $href_base . '&amp;' : '';
                 error: function(xhr) {
                     $(".loading").hide();
                     $(".not-loading").show();
-                    if (xhr.status === 429) {
+                    if (xhr.status === 429 || xhr.status === 503) {
                         var retry = (xhr.responseJSON && xhr.responseJSON.retry_after) ? parseInt(xhr.responseJSON.retry_after, 10) : 0;
-                        $("#alert-info, #alert-ready, #alert-error").hide();
-                        $("#alert-rate-limit").text(retry > 0 ? "Too many attempts. Please wait " + retry + " seconds and try again." : "Too many attempts. Please wait and try again.").fadeIn();
-                        $("input.form-control").prop("disabled", true);
-                        $("#submit-btn").prop("disabled", true);
+                        if (!retry && typeof xhr.getResponseHeader === 'function') {
+                            retry = parseInt(xhr.getResponseHeader('Retry-After'), 10) || 0;
+                        }
+                        startRateLimitCountdown(retry, xhr.status === 503);
                     } else {
                         $("#alert-error").fadeIn();
                         $("input.form-control").prop("disabled", false);
